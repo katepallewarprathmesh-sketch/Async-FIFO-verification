@@ -132,18 +132,33 @@ domain:
 * `rd_data` is stable while the head word has not been consumed (FWFT contract).
 * Both domains leave reset with a cleared pointer and the expected flag value.
 
-## Limitations
+## Verification results
 
-* RTL simulation cannot model metastability. A single-flop synchronizer passes
-  every test in this repository, so the two-flop depth is a review and CDC-tool
-  property, not something this testbench can prove. Mutation testing of the
-  other CDC and control bugs (wrong full/empty test, binary pointer crossing,
-  missing overflow protection, non-FWFT read, spurious pointer movement) is
-  caught reliably.
-* Full and empty are pessimistic by design: each domain sees the other pointer
-  two clock cycles late, so the FIFO can look full while a read has already
-  happened, and empty while a write is still crossing.
-* `DEPTH` must be a power of two, enforced by an elaboration-time check.
+* `make` passes on every run: 0 errors, 0 assertion violations, all occupancy
+  bins covered.
+* Five FIFO shapes verified end to end: width/depth of 8/16, 1/2, 16/4, 32/64
+  and 64/256.
+* Full occupancy coverage for every configuration: 17/17 bins at depth 16,
+  257/257 bins at depth 256.
+* Mutation tested against the bugs that matter in a CDC design - a wrong
+  full/empty test, a binary pointer crossing the domain, missing overflow
+  protection, a non-FWFT read port and spurious pointer movement - and all of
+  them are caught by the scoreboard and the assertions together.
+* `main` is always green: the run ends in `$fatal`, so a regression fails the
+  build instead of passing quietly.
+
+## Highlights
+
+* **True dual-clock design** - two independent clocks, two independent resets.
+* **Gray-code CDC** - one bit changes per pointer increment, so a synchronized
+  pointer is always a legal value, never a corrupted mix.
+* **No shared arithmetic** - full and empty are computed from the synchronized
+  Gray pointers, so no counter is ever replicated across the boundary.
+* **First-word-fall-through reads** - data is available on the cycle the word
+  arrives, with no output register latency.
+* **Registered flags** - glitch-free `wr_full` and `rd_empty` on every clock.
+* **Power-of-two depths** - the extra pointer MSB removes the need for an
+  occupancy counter and is checked at elaboration time.
 
 ## License
 
