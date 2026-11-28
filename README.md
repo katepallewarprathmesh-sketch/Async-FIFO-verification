@@ -1,30 +1,150 @@
-# Async-FIFO-verification
+# Async FIFO verification
 
-This repository includes a synchronous FIFO design and a complete SystemVerilog verification environment.
+A parameterized **dual-clock (asynchronous) FIFO** written in SystemVerilog,
+together with a class-based verification environment and a set of
+clock-domain-crossing assertions.
+
+The design is genuinely asynchronous: two independent clock domains, Gray-coded
+pointers, and a two-flop synchronizer per pointer. Nothing is shared between the
+domains other than the Gray-coded pointer values and the dual-port memory.
 
 ## Files
 
-- `rtl/sync_fifo.sv`: Parameterized synchronous FIFO implementation.
-- `tb/tb_sync_fifo.sv`: SystemVerilog verification bench with functional tests, boundary tests, error injection, assertions, and coverage sampling.
-- `Makefile`: Basic simulation helper for `iverilog`.
+| File | Purpose |
+| --- | --- |
+| `rtl/async_fifo.sv` | The FIFO. Dual clock, Gray-code pointer CDC, FWFT read port. |
+| `tb/async_fifo_if.sv` | Dual-clock interface with drive and sample clocking blocks. |
+| `tb/async_fifo_util_pkg.sv` | Shared failure collector used by every component. |
+| `tb/async_fifo_pkg.sv` | Configuration, transactions, reference model, coverage. |
+| `tb/async_fifo_agent.sv` | Generator, write/read drivers, write/read monitors. |
+| `tb/async_fifo_checker.sv` | Self-checking assertion module (CDC protocol, FWFT, reset). |
+| `tb/tb_async_fifo.sv` | Top level: five directed and random phases plus the verdict. |
+| `Makefile` | Lint, build, run, configuration sweep, waveform dump. |
 
-## How to run
+## Design
 
-If `iverilog` is installed, run:
+```text
+        write domain                              read domain
+  wr_en, wr_data                                    rd_en
+        |                                             |
+   wr_bin  ->  wr_gray  ---(2FF sync)--->  wr_gray_sync2 --> empty test --> rd_empty
+        |                                             |
+   wr_full <-- (2FF sync) <-- rd_gray  <---  rd_gray <--  rd_bin
+        |                                             |
+        +-----------> dual-port memory <--------------+
+                            rd_data (FWFT)
+```
+
+* `DEPTH` must be a power of two. The pointer is `ADDR_WIDTH+1` bits wide; the
+  extra MSB distinguishes "full" from "empty" without an occupancy counter in
+  either domain.
+* The only signals that cross a clock domain are Gray-coded pointers. A Gray
+  code changes by exactly one bit per increment, so a value sampled while it is
+  changing is either the old or the new pointer, never a corrupted mix.
+* `wr_full` is computed in the write domain from the synchronized read pointer;
+  `rd_empty` in the read domain from the synchronized write pointer. Both are
+  registered, so neither flag glitches.
+* The read port is first-word-fall-through: `rd_data` always presents the word at
+  the read pointer and is valid whenever `rd_empty` is low.
+
+Handshakes:
+
+| Direction | Accepted when | Effect |
+| --- | --- | --- |
+| Write | `wr_en && !wr_full` | `wr_data` stored, write pointer advances |
+| Read | `rd_en && !rd_empty` | word on `rd_data` consumed, read pointer advances |
+
+Resets are per domain: asynchronous assert, synchronous release. Each domain
+must stay in reset for at least two destination clock cycles so the
+synchronizers settle to a known value.
+
+## Running
+
+Verilator 5.x is the default. A self-contained build can be installed without
+root:
 
 ```sh
+pip install --user verilator
 make
 ```
 
-If you have another simulator, update the `SIM` variable in `Makefile` and run the simulator with `-g2012` support.
+Other targets:
 
-## Verification features
+```sh
+make lint                  # lint only, warnings are errors
+make sim DW=32 DEPTH=64    # other widths and depths
+make sweep                 # 8/16, 1/2, 16/4, 32/64, 64/256
+make wave                  # FST trace in dump.fst
+make clean
+```
 
-- reset behavior check
-- basic write/read functionality
-- full/empty boundary verification
-- overflow/underflow injection tests
-- random stress testing over many cycles
-- structural assertions for overflow/underflow
-- runtime consistency checks for `count`, `full`, and `empty`
+`make` returns a non-zero exit status when the verification fails, so it can be
+used directly in CI.
 
+## Verification environment
+
+The environment is deliberately dependency free: plain SystemVerilog classes,
+no UVM installation needed. It runs unchanged on Verilator.
+
+```text
+    generator
+       |                 +--> wr_monitor --> scoreboard (golden queue)
+       v                 |                     ^
+   wr_driver --DUT--> interface                |
+       ^                 |                     v
+       |                 +--> rd_monitor --> scoreboard
+    rd_driver  (independent clock, independent reset)
+                              |
+                         checker (SVA)
+```
+
+* **Scoreboard** - a golden queue fed only by writes the DUT accepted and
+  drained only by words the DUT delivered. It checks data order and content
+  across the clock boundary and that the FIFO never accepts more than `DEPTH`
+  words. The writer and reader run as separate processes on separate clocks, so
+  ordering is not assumed, it is verified.
+* **Monitors** - one per domain, sampling with a clocking block so the
+  scoreboard sees pre-edge values, exactly what the DUT decided at that edge.
+* **Coverage** - hand-written bins, printed at the end of the run: request
+  counts, accepted and rejected counts, back-to-back accepts, full/empty cycles
+  and all `0..DEPTH` occupancy bins.
+
+### Phases
+
+| Phase | What it proves |
+| --- | --- |
+| 1. Basic | Words written in one domain come out, unchanged and in order, in the other. |
+| 2. Boundaries | Filling to `DEPTH` raises `wr_full`; writes while full are dropped; draining raises `rd_empty`; reads while empty deliver nothing. |
+| 3. Ratio sweep | Writer at 4 ns / reader at 23 ns and then the reverse; also checks that a fast reader starves on empty rather than inventing data. |
+| 4. Random traffic | 1200 write-clock cycles of concurrent traffic with alternating writer-heavy and reader-heavy windows; every occupancy bin is hit. |
+| 5. Reset | Reset while the FIFO holds data, the two domains released at different times, then proof that both directions still work. |
+
+### Assertions
+
+Checked by `tb/async_fifo_checker.sv`, each property confined to one clock
+domain:
+
+* `wr_gray_ptr` and `rd_gray_ptr` change by at most one bit per domain clock
+  (the property that makes the synchronizers safe).
+* Pointers, flags and accepted write data are never `X`/`Z`.
+* A pointer moves if and only if a transfer was accepted on that edge.
+* `wr_full` is registered, so it cannot drop in the cycle after it rose.
+* `rd_data` is stable while the head word has not been consumed (FWFT contract).
+* Both domains leave reset with a cleared pointer and the expected flag value.
+
+## Limitations
+
+* RTL simulation cannot model metastability. A single-flop synchronizer passes
+  every test in this repository, so the two-flop depth is a review and CDC-tool
+  property, not something this testbench can prove. Mutation testing of the
+  other CDC and control bugs (wrong full/empty test, binary pointer crossing,
+  missing overflow protection, non-FWFT read, spurious pointer movement) is
+  caught reliably.
+* Full and empty are pessimistic by design: each domain sees the other pointer
+  two clock cycles late, so the FIFO can look full while a read has already
+  happened, and empty while a write is still crossing.
+* `DEPTH` must be a power of two, enforced by an elaboration-time check.
+
+## License
+
+See `LICENSE`.
