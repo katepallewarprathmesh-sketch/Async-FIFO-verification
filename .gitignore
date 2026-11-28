@@ -1,0 +1,18 @@
+# Verilator build products
+obj_dir/
+*.mk
+*.d
+*.o
+*.a
+
+# waveforms and simulator output
+dump.fst
+dump.vcd
+simv
+simv.vcd
+*.vvp
+*.fst
+
+# editor and OS noise
+.DS_Store
+*.swp
